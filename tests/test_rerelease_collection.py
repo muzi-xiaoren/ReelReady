@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from reelready import config, db
 from reelready.models import Event, Movie, MovieStatus, now
 from reelready.services.collector import _collect_douban, _collect_tmdb, _new_candidate
-from reelready.services.movies import apply_douban, apply_tmdb, restore_primary_year, same_douban_movie
+from reelready.services.movies import apply_douban, apply_tmdb, find_unlinked_tmdb_match, restore_primary_year, same_douban_movie
 from reelready.settings import AppSettings, load_settings
 from reelready.sources.douban import DoubanClient, DoubanMovie
 from reelready.sources.tmdb import TMDBClient, TMDBError, TMDBMovie
@@ -70,6 +70,40 @@ class RereleaseCollectionTests(unittest.TestCase):
         self.assertEqual(self.events(), [])
         self.tmdb.movie.assert_called_once_with(396535, self.settings.check.provider_regions)
         self.douban.find.assert_not_called()
+
+    def test_tmdb_rerelease_reuses_watched_douban_record_without_shared_ids(self):
+        self.settings.collect.include_rereleases = True
+        with db.session_scope() as session:
+            existing = Movie(title='釜山行', original_title='부산행', year=2016, douban_id='douban',
+                             status=MovieStatus.WATCHED, personal_rating=3,
+                             details={'pubdates': [self.recent + '(意大利)']})
+            session.add(existing)
+            session.flush()
+            movie_id = existing.id
+        self.assertEqual(self.collect(), 0)
+        [movie] = self.movies()
+        self.assertEqual((movie.id, movie.status, movie.personal_rating), (movie_id, MovieStatus.WATCHED, 3))
+        self.assertEqual((movie.douban_id, movie.tmdb_id, movie.imdb_id), ('douban', 396535, 'tt5700672'))
+        self.assertTrue(movie.details['is_rerelease'])
+        self.assertEqual(self.events(), [])
+
+    def test_cross_site_match_requires_unique_corroboration_without_conflicting_ids(self):
+        item = TMDBMovie(245891, '疾速追杀', 'John Wick', 2014, imdb_id='tt2911666',
+                         details={'directors': [{'name': '查德'}]})
+        with db.session_scope() as session:
+            movie = Movie(title=item.title, original_title=item.original_title, year=2014, douban_id='d1')
+            session.add(movie)
+            self.assertIsNone(find_unlinked_tmdb_match(session, item))
+            movie.details = {'directors': [{'name': '另一位导演'}]}
+            self.assertIsNone(find_unlinked_tmdb_match(session, item))
+            movie.details = item.details
+            self.assertIs(find_unlinked_tmdb_match(session, item), movie)
+            movie.imdb_id = 'tt9999999'
+            self.assertIsNone(find_unlinked_tmdb_match(session, item))
+            movie.imdb_id = None
+            session.add(Movie(title=item.title, original_title=item.original_title, year=2014,
+                              douban_id='d2', details=item.details))
+            self.assertIsNone(find_unlinked_tmdb_match(session, item))
 
     def test_enabled_keeps_primary_year_and_all_regional_dates_and_deduplicates(self):
         self.settings.collect.include_rereleases = True

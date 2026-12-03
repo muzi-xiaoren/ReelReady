@@ -235,18 +235,17 @@ def same_douban_movie(movie: Movie, item: DoubanMovie) -> bool:
     year = int(release[:4]) if release[:4].isdigit() else movie.year
     titles = [movie.title, movie.original_title or '', *((movie.details or {}).get('aliases') or [])]
     return matching_titles(titles, [item.title, item.original_title or '', *(item.details.get('aliases') or [])]) and (
-        year is None or item.year is None or abs(year - item.year) <= 1 or _shared_release_date(movie, item)
+        year is None or item.year is None or abs(year - item.year) <= 1 or _matching_release_dates(movie.details or {}, item.details)
     )
 
 
-def _shared_release_date(movie: Movie, item: DoubanMovie) -> bool:
+def _matching_release_dates(tmdb: dict, douban: dict) -> bool:
     """Douban and TMDB may date a festival cut years apart, but list the same release day."""
-    details = movie.details or {}
     tmdb_dates = {
-        entry.get('date') for entry in [*(details.get('releases') or []), *(details.get('collection_releases') or [])]
+        entry.get('date') for entry in [*(tmdb.get('releases') or []), *(tmdb.get('collection_releases') or [])]
         if isinstance(entry, dict)
     }
-    douban_dates = {m.group(0) for value in item.details.get('pubdates') or [] if (m := _FULL_DATE.match(str(value)))}
+    douban_dates = {m.group(0) for value in douban.get('pubdates') or [] if (m := _FULL_DATE.match(str(value)))}
     return bool(tmdb_dates & douban_dates)
 
 
@@ -256,6 +255,36 @@ def find_unlinked_douban_match(session: Session, item: DoubanMovie) -> Movie | N
         if same_douban_movie(movie, item):
             return movie
     return None
+
+
+def find_unlinked_tmdb_match(session: Session, item: TMDBMovie) -> Movie | None:
+    """Link a TMDB detail to a unique Douban record using corroborated identity."""
+    if not item.year or not item.original_title:
+        return None
+
+    def directors(info: dict) -> list[str]:
+        return [p['name'] for p in info.get('directors') or [] if isinstance(p, dict) and p.get('name')]
+
+    remote_directors = directors(item.details)
+    candidates = select(Movie).where(Movie.tmdb_id.is_(None), Movie.douban_id.is_not(None),
+                                      Movie.year == item.year)
+    match = None
+    for movie in session.scalars(candidates):
+        if movie.imdb_id and item.imdb_id and movie.imdb_id != item.imdb_id:
+            continue
+        if not matching_titles([movie.original_title or ''], [item.original_title]):
+            continue
+        details = movie.details or {}
+        local_directors = directors(details)
+        if local_directors and remote_directors:
+            if not matching_titles(local_directors, remote_directors):
+                continue
+        elif not _matching_release_dates(item.details, details):
+            continue
+        if match is not None:
+            return None
+        match = movie
+    return match
 
 
 def link_ids(session: Session, movie: Movie, tmdb: TMDBClient | None, douban: DoubanClient) -> Movie:
@@ -440,8 +469,14 @@ def upsert_candidate_douban(session: Session, item: DoubanMovie) -> tuple[Movie,
 
 def upsert_candidate_tmdb(session: Session, item: TMDBMovie) -> tuple[Movie, bool]:
     existing = find_existing(session, tmdb_id=item.id, imdb_id=item.imdb_id)
+    if existing is None:
+        existing = find_unlinked_tmdb_match(session, item)
     if existing is not None:
+        newly_linked = existing.tmdb_id is None
         existing = assign_ids(session, existing, tmdb_id=item.id, imdb_id=item.imdb_id)
+        if newly_linked:
+            apply_tmdb(existing, item)
+            return existing, False
         restore_primary_year(existing)
         existing.tmdb_rating = item.rating
         existing.tmdb_votes = item.votes
