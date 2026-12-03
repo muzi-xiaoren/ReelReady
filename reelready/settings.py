@@ -10,7 +10,7 @@ import string
 from collections.abc import Callable
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 
 from .db import session_scope
@@ -69,11 +69,18 @@ class PTSettings(BaseModel):
 
 class TorrentRules(BaseModel):
     resolutions: list[str] = _field(["2160p", "1080p"], "允许的清晰度（同做种数时从上到下优先）", "先筛选清晰度、体积、做种数和片源，优先下载做种人数最多的资源；人数相同时按清晰度顺序、中字和 HDR 择优。全部不符合时继续监测。", widget="resolutions")
-    max_size_gb: float = _field(30, "单个种子体积上限(GB)")
+    min_size_gb: float = Field(0, ge=0, allow_inf_nan=False, title="单个种子体积下限(GB)", description="留空或填 0 表示不限。设置下限后，体积未知的种子也会被排除。")
+    max_size_gb: float = _field(30, "单个种子体积上限(GB)", "留空或填 0 表示不限。")
     min_seeders: int = _field(1, "最少做种数")
     prefer_chinese_sub: bool = _field(True, "中字优先")
     prefer_hdr: bool = _field(True, "HDR / 杜比视界优先")
     exclude_remux: bool = _field(True, "排除 Remux 和原盘")
+
+    @model_validator(mode="after")
+    def validate_size_range(self) -> "TorrentRules":
+        if self.min_size_gb and self.max_size_gb and self.min_size_gb > self.max_size_gb:
+            raise ValueError("种子体积下限不能大于上限")
+        return self
 
 
 class QBittorrentSettings(BaseModel):

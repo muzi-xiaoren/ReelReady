@@ -32,7 +32,7 @@
 |---|---|
 | 允许的清晰度（按优先级） | 2160p > 1080p，720p 及以下不下 |
 | 排除 | 枪版（CAM / TS / TC 等）、Remux、原盘 |
-| 体积上限 | 30 GB |
+| 单个种子体积 | 下限默认不限，上限默认 30 GB。两端均可设置，留空或填 0 表示该端不限 |
 | 排序 | 做种数 → 清晰度 → 中字优先 → HDR / 杜比视界优先 |
 
 每月 1 日，如果上次发布后镜像里的代码有改动，会自动发布一个新版本（补丁号加 1；只改文档、测试或 workflow 不发版），版本列表见 [Releases](https://github.com/muzi-xiaoren/ReelReady/releases)。可使用 `ghcr.io/muzi-xiaoren/reelready:1.0.1` 这样的版本号固定版本，或 `:latest` 跟随最新发布；镜像支持 `linux/amd64` 和 `linux/arm64`。

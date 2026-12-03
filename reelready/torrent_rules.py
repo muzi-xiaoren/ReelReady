@@ -147,6 +147,10 @@ def evaluate(torrent: TorrentInfo, rules: TorrentRules) -> Evaluated:
         return reject(f"清晰度 {parsed.resolution or '未知'} 不在允许范围")
     if rules.exclude_remux and (parsed.remux or parsed.disc):
         return reject("Remux / 原盘")
+    if rules.min_size_gb and torrent.size_bytes < rules.min_size_gb * GB:
+        if torrent.size_bytes <= 0:
+            return reject("种子体积未知，无法确认是否达到下限")
+        return reject(f"种子体积低于 {rules.min_size_gb:g} GB 下限")
     if rules.max_size_gb and torrent.size_bytes > rules.max_size_gb * GB:
         return reject(f"体积 {torrent.size_bytes / GB:.1f} GB 超过上限")
     if torrent.seeders < rules.min_seeders:

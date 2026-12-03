@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from reelready.settings import AppSettings, CollectSettings, TorrentRules
 from reelready.services.movies import collection_cutoff, within_collection_window
 from reelready.sources.tmdb import _from_payload
-from reelready.torrent_rules import TorrentInfo, parse, pick_best
+from reelready.torrent_rules import GB, TorrentInfo, parse, pick_best
 from reelready.web import forms
 
 
@@ -79,6 +79,32 @@ class SettingsControlsTests(unittest.TestCase):
         best, ranked = pick_best(hits, rules)
         self.assertEqual(best.torrent.torrent_id, 'hd')
         self.assertFalse(ranked[-1].ok)
+
+    def test_torrent_size_range_filters_before_ranking_and_includes_endpoints(self):
+        rules = forms.parse(TorrentRules(), {'min_size_gb': '1.5', 'max_size_gb': '2'})
+        lower, upper = 3 * GB // 2, 2 * GB
+        hits = [TorrentInfo(1, 'test', str(n), 'Movie 1080p', size_bytes=n, seeders=seeds)
+                for n, seeds in [(0, 90), (lower - 1, 80), (lower, 1), (upper, 2), (upper + 1, 70)]]
+        best, ranked = pick_best(hits, rules)
+        self.assertEqual(best.torrent.size_bytes, upper)
+        self.assertEqual([e.torrent.size_bytes for e in ranked if e.ok], [upper, lower])
+        reasons = {e.torrent.size_bytes: e.reason for e in ranked if not e.ok}
+        self.assertIn('体积未知', reasons[0])
+        self.assertIn('下限', reasons[lower - 1])
+        self.assertIn('上限', reasons[upper + 1])
+
+    def test_size_limits_can_be_disabled_independently_and_validate_on_save(self):
+        legacy = TorrentRules.model_validate({'max_size_gb': 30})
+        self.assertEqual(legacy.min_size_gb, 0)
+        for minimum in ('-1', '31'):
+            with self.subTest(minimum=minimum), self.assertRaises(ValidationError):
+                forms.parse(legacy, {'min_size_gb': minimum})
+        rules = forms.parse(legacy, {'min_size_gb': '40', 'max_size_gb': '0'})
+        large = TorrentInfo(1, 'test', 'large', 'Movie 1080p', size_bytes=50 * GB, seeders=1)
+        unknown = TorrentInfo(1, 'test', 'unknown', 'Movie 1080p', seeders=1)
+        self.assertIsNotNone(pick_best([large], rules)[0])
+        cleared = forms.parse(rules, {'min_size_gb': ''})
+        self.assertIsNotNone(pick_best([unknown], cleared)[0])
 
     def test_explicit_resolution_beats_disc_source_uhd(self):
         self.assertEqual(parse(TorrentInfo(1, 'test', 'hd', 'Movie 1080p UHD BluRay')).resolution, 1080)

@@ -33,7 +33,7 @@ Movies reach cinemas long before they are released online, and private trackers 
 |---|---|
 | Allowed resolutions (by priority) | 2160p > 1080p; nothing at 720p or below |
 | Excluded | Cam / TS / TC recordings, remuxes, full discs |
-| Size limit | 30 GB |
+| Torrent size | No minimum and a 30 GB maximum by default. Leave either limit blank or enter 0 to disable it. |
 | Ranking | seeders → resolution → Chinese subtitles → HDR / Dolby Vision |
 
 On the 1st of each month, a new patch version is released automatically if the code in the image has changed since the last release (changes to docs, tests or workflows alone do not trigger one); see [Releases](https://github.com/muzi-xiaoren/ReelReady/releases). Pin a version such as `ghcr.io/muzi-xiaoren/reelready:1.0.1`, or use `:latest` to follow releases. Images support `linux/amd64` and `linux/arm64`.
