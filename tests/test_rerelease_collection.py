@@ -295,6 +295,95 @@ class RereleaseCollectionTests(unittest.TestCase):
         for field in ('aliases', 'pubdates', 'durations'):
             self.assertNotIn(field, saved.details)
 
+    def add_twins(self, tmdb_releases):
+        """A TMDB record and a Douban record of one rerelease, created before they could be linked."""
+        with db.session_scope() as session:
+            tmdb_row = Movie(title='杀死比尔：血色全传', original_title='Kill Bill: The Whole Bloody Affair',
+                             year=2011, source='tmdb', tmdb_id=414419, imdb_id='tt6019206',
+                             status=MovieStatus.WATCHED, personal_rating=2, personal_review='影评',
+                             details={'release_date': '2011-03-27', 'releases': tmdb_releases})
+            douban_row = Movie(title='杀死比尔：血色全传', original_title='Kill Bill: The Whole Bloody Affair',
+                               year=2004, source='douban', douban_id='10756537', douban_rating=8.7,
+                               status=MovieStatus.WATCHED, personal_rating=2,
+                               details={'pubdates': ['2026-09-04(中国大陆)'], 'aliases': ['杀死比尔：整个血腥事件']})
+            session.add_all([tmdb_row, douban_row])
+            session.flush()
+            session.add(Event(kind='watched', title='看过', movie_id=douban_row.id))
+            return tmdb_row.id, douban_row.id
+
+    def test_douban_record_merges_into_tmdb_twin_once_release_dates_match(self):
+        from reelready.services.movies import upsert_candidate_douban
+        tmdb_id, douban_id = self.add_twins([{'date': '2011-03-27', 'region': 'US'}, {'date': '2026-09-04', 'region': 'CN'}])
+        with db.session_scope() as session:
+            kept, _ = upsert_candidate_douban(session, DoubanMovie('10756537', '杀死比尔：血色全传', rating=8.7, votes=130000))
+            self.assertEqual(kept.id, tmdb_id)
+        [saved] = self.movies()
+        self.assertEqual((saved.id, saved.douban_id, saved.tmdb_id, saved.year), (tmdb_id, '10756537', 414419, 2011))
+        self.assertEqual((saved.douban_rating, saved.personal_review), (8.7, '影评'))
+        self.assertIn('杀死比尔：整个血腥事件', saved.details['aliases'])
+        self.assertEqual([event.movie_id for event in self.events()], [tmdb_id])
+
+    def test_douban_record_stays_apart_without_shared_release_evidence(self):
+        from reelready.services.movies import upsert_candidate_douban
+        self.add_twins([{'date': '2011-03-27', 'region': 'US'}])
+        with db.session_scope() as session:
+            upsert_candidate_douban(session, DoubanMovie('10756537', '杀死比尔：血色全传', rating=8.7, votes=130000))
+        self.assertEqual(len(self.movies()), 2)
+
+    def test_tmdb_record_arriving_after_douban_record_merges_on_linking(self):
+        from reelready.services.movies import link_ids, upsert_candidate_tmdb
+        with db.session_scope() as session:
+            session.add(Movie(title='杀死比尔：血色全传', original_title='Kill Bill: The Whole Bloody Affair',
+                              year=2004, source='douban', douban_id='10756537', douban_rating=8.7,
+                              status=MovieStatus.WATCHED,
+                              details={'pubdates': ['2026-09-04(中国大陆)']}))
+        with db.session_scope() as session:
+            movie, is_new = upsert_candidate_tmdb(session, TMDBMovie(
+                414419, '杀死比尔：血色全传', original_title='Kill Bill: The Whole Bloody Affair', year=2011,
+                release_date='2011-03-27', imdb_id='tt6019206', rating=8.1, votes=1500,
+                details={'releases': [{'date': '2026-09-04', 'region': 'CN'}]}))
+            self.assertTrue(is_new)  # A different year keeps the direct TMDB match from firing.
+            kept = link_ids(session, movie, None, self.douban)
+            self.assertEqual(kept.douban_id, '10756537')
+        [saved] = self.movies()
+        self.assertEqual((saved.douban_id, saved.tmdb_id, saved.status), ('10756537', 414419, MovieStatus.WATCHED))
+
+    def test_collection_sweep_merges_existing_duplicates(self):
+        from reelready.services.movies import merge_all_twins
+        tmdb_id, _ = self.add_twins([{'date': '2026-09-04', 'region': 'CN'}])
+        with db.session_scope() as session:
+            self.assertEqual(merge_all_twins(session), 1)
+        with db.session_scope() as session:
+            self.assertEqual(merge_all_twins(session), 0)
+        [saved] = self.movies()
+        self.assertEqual((saved.id, saved.douban_id, saved.tmdb_id), (tmdb_id, '10756537', 414419))
+
+    def test_sweep_leaves_ambiguous_duplicates_alone(self):
+        from reelready.services.movies import merge_all_twins
+        self.add_twins([{'date': '2026-09-04', 'region': 'CN'}])
+        with db.session_scope() as session:
+            session.add(Movie(title='杀死比尔：血色全传', original_title='Kill Bill: The Whole Bloody Affair',
+                              year=2011, source='tmdb', tmdb_id=999, details={'release_date': '2011-03-27',
+                              'releases': [{'date': '2026-09-04', 'region': 'CN'}]}))
+        with db.session_scope() as session:
+            self.assertEqual(merge_all_twins(session), 0)
+        self.assertEqual(len(self.movies()), 3)
+
+    def test_refresh_of_douban_record_merges_into_tmdb_twin(self):
+        from reelready.services.movie_metadata import refresh_metadata
+        tmdb_id, douban_id = self.add_twins([{'date': '2026-09-04', 'region': 'CN'}])
+        douban_context = MagicMock()
+        douban_context.__enter__.return_value = self.douban
+        self.douban.detail.return_value = DoubanMovie(
+            '10756537', '杀死比尔：血色全传', original_title='Kill Bill: The Whole Bloody Affair', year=2004,
+            rating=8.7, votes=130000, details={'pubdates': ['2026-09-04(中国大陆)']})
+        self.tmdb.find.return_value = None
+        with patch('reelready.services.movie_metadata.make_douban', return_value=douban_context), patch('reelready.services.movie_metadata.make_tmdb', return_value=self.tmdb), patch('reelready.services.pt.revalidate_cached_candidates') as revalidate:
+            refresh_metadata(douban_id)
+        [saved] = self.movies()
+        self.assertEqual((saved.id, saved.douban_id, saved.tmdb_id), (tmdb_id, '10756537', 414419))
+        revalidate.assert_called_once_with(movie_ids=[tmdb_id])
+
 
 
 class MovieIdentityTests(unittest.TestCase):

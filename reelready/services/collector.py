@@ -15,6 +15,7 @@ from .movies import (
     cache_poster,
     find_existing,
     link_ids,
+    merge_all_twins,
     within_collection_window,
     ratings_text,
     upsert_candidate_douban,
@@ -50,6 +51,11 @@ def run_collect(settings: AppSettings) -> str:
     finally:
         if tmdb is not None:
             tmdb.close()
+    # Records that arrived before their counterpart had matching details are caught here.
+    with session_scope() as session:
+        merged = merge_all_twins(session)
+    if merged:
+        notes.append(f"合并重复影片 {merged} 部")
     return "；".join([f"新增 {created} 部待确认影片", *notes])
 
 

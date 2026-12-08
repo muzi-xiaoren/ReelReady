@@ -12,7 +12,7 @@ from ..settings import load_settings
 from ..sources.douban import DoubanError
 from ..sources.tmdb import TMDBError
 from .clients import make_douban, make_tmdb
-from .movies import apply_douban, apply_tmdb
+from .movies import apply_douban, apply_tmdb, merge_twin
 from .checker import apply_availability
 
 log = logging.getLogger(__name__)
@@ -103,6 +103,9 @@ def refresh_metadata(movie_id: int) -> None:
                     }
                 douban_info = None
                 notes.append('豆瓣条目与影片不匹配，已跳过该条资料')
+        # Fresh details can show that the other source's record is the same film.
+        row = merge_twin(session, row)
+        movie_id = row.id
         details = dict(row.details or {})
         details['sources'] = [source for source, item in [('豆瓣', douban_info), ('TMDB', tmdb_info)] if item]
         details['message'] = '；'.join(notes) or ('资料已更新' if douban_info or tmdb_info else '暂未匹配到详细资料，可稍后重试')

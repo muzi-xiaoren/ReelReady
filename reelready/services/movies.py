@@ -257,6 +257,65 @@ def find_unlinked_douban_match(session: Session, item: DoubanMovie) -> Movie | N
     return None
 
 
+def merge_into_tmdb_twin(session: Session, movie: Movie, item: DoubanMovie | None = None) -> Movie:
+    """Fold a Douban-only record into the TMDB record of the same film.
+
+    The TMDB twin may have lacked matching evidence (a regional year, no release dates)
+    when the Douban record arrived, so look again once both sides are known.
+    """
+    if movie.tmdb_id or not movie.douban_id:
+        return movie
+    item = item or _stored_douban(movie)
+    twins = [
+        other for other in session.scalars(select(Movie).where(
+            Movie.douban_id.is_(None), Movie.tmdb_id.is_not(None), Movie.id != movie.id))
+        if same_douban_movie(other, item)
+    ]
+    if len(twins) != 1:
+        return movie
+    kept = assign_ids(session, twins[0], douban_id=movie.douban_id)
+    apply_douban(kept, item)
+    log.info("Merged Douban record %s into TMDB %s", item.id, kept.tmdb_id)
+    return kept
+
+
+def _stored_douban(movie: Movie) -> DoubanMovie:
+    """The Douban side of a Douban-only record, as already saved locally."""
+    return DoubanMovie(movie.douban_id, movie.title, original_title=movie.original_title, year=movie.year,
+                       rating=movie.douban_rating, votes=movie.douban_votes, cover=movie.poster_url,
+                       intro=movie.overview, imdb_id=movie.imdb_id, details=dict(movie.details or {}))
+
+
+def merge_twin(session: Session, movie: Movie) -> Movie:
+    """Merge ``movie`` with its record from the other source, whichever side it is on."""
+    if movie.douban_id and not movie.tmdb_id:
+        return merge_into_tmdb_twin(session, movie)
+    if not movie.tmdb_id or movie.douban_id:
+        return movie
+    matches = [
+        other for other in session.scalars(select(Movie).where(
+            Movie.tmdb_id.is_(None), Movie.douban_id.is_not(None), Movie.id != movie.id))
+        if same_douban_movie(movie, _stored_douban(other))
+    ]
+    if len(matches) != 1:
+        return movie
+    tmdb_id = movie.tmdb_id
+    # Only merges when ``movie`` is also that Douban record's single TMDB match.
+    kept = merge_into_tmdb_twin(session, matches[0])
+    return kept if kept.tmdb_id == tmdb_id else movie
+
+
+def merge_all_twins(session: Session) -> int:
+    """Sweep the library for Douban-only records whose TMDB record is already here."""
+    merged = 0
+    ids = list(session.scalars(select(Movie.id).where(Movie.tmdb_id.is_(None), Movie.douban_id.is_not(None))))
+    for movie_id in ids:
+        movie = session.get(Movie, movie_id)
+        if movie is not None and merge_into_tmdb_twin(session, movie).tmdb_id:
+            merged += 1
+    return merged
+
+
 def find_unlinked_tmdb_match(session: Session, item: TMDBMovie) -> Movie | None:
     """Link a TMDB detail to a unique Douban record using corroborated identity."""
     if not item.year or not item.original_title:
@@ -317,7 +376,8 @@ def link_ids(session: Session, movie: Movie, tmdb: TMDBClient | None, douban: Do
             apply_douban(movie, douban.detail(movie.douban_id))
         except DoubanError:
             log.info("Douban details unavailable for movie %s", movie.id)
-    return movie
+    # The other source may already hold this film under a different year or title.
+    return merge_twin(session, movie)
 
 
 def poster_path(movie_id: int):
@@ -459,7 +519,7 @@ def upsert_candidate_douban(session: Session, item: DoubanMovie) -> tuple[Movie,
         existing = assign_ids(session, existing, douban_id=item.id, imdb_id=item.imdb_id)
         existing.douban_rating = item.rating
         existing.douban_votes = item.votes
-        return existing, False
+        return merge_into_tmdb_twin(session, existing), False
     movie = Movie(title=item.title, source="douban", douban_id=item.id, imdb_id=item.imdb_id)
     apply_douban(movie, item)
     session.add(movie)
@@ -480,7 +540,7 @@ def upsert_candidate_tmdb(session: Session, item: TMDBMovie) -> tuple[Movie, boo
         restore_primary_year(existing)
         existing.tmdb_rating = item.rating
         existing.tmdb_votes = item.votes
-        return existing, False
+        return merge_twin(session, existing), False
     movie = Movie(title=item.title, source="tmdb", tmdb_id=item.id, imdb_id=item.imdb_id)
     apply_tmdb(movie, item)
     session.add(movie)
